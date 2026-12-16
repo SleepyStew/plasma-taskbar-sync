@@ -116,12 +116,16 @@ def _lock_path(state_path: Path) -> Path:
     return state_path.with_name("sync.lock")
 
 
-def _managers_in_sync(managers: list[TaskManager]) -> bool:
+def _managers_in_sync(
+    managers: list[TaskManager], *, sync_grouping: bool = False,
+) -> bool:
     values = {manager.launchers for manager in managers}
+    grouping = {manager.grouping for manager in managers}
     return (
         bool(managers)
         and len(values) == 1
         and all(manager.root == manager.general for manager in managers)
+        and (not sync_grouping or (len(grouping) == 1 and None not in grouping))
     )
 
 
@@ -130,14 +134,15 @@ def command_status(
     state_path: Path,
     *,
     as_json: bool = False,
+    sync_grouping: bool = False,
 ) -> int:
     service = service_details()
     running = service.active == "active"
     taskbar_error: str | None = None
     try:
         state = read_state(state_path)
-        managers = client.task_managers(state)
-        synced: bool | None = _managers_in_sync(managers)
+        managers = client.task_managers(state, include_grouping=sync_grouping)
+        synced: bool | None = _managers_in_sync(managers, sync_grouping=sync_grouping)
     except _EXPECTED_ERRORS as error:
         managers = []
         synced = None
@@ -183,9 +188,10 @@ def command_once(
     state_path: Path,
     *,
     dry_run: bool = False,
+    sync_grouping: bool = False,
 ) -> int:
     with exclusive_lock(_lock_path(state_path)):
-        result = sync_once(client, state_path, dry_run=dry_run)
+        result = sync_once(client, state_path, dry_run=dry_run, sync_grouping=sync_grouping)
     if result.managers == 0:
         print("No Plasma task managers found", file=sys.stderr)
         return 1
@@ -204,6 +210,7 @@ def command_watch(
     state_path: Path,
     fallback_interval: float,
     *,
+    sync_grouping: bool = False,
     event_source_factory: Callable[[Path], EventSource] = (
         InotifyEventSource
     ),
@@ -254,7 +261,9 @@ def command_watch(
             if now >= next_sync or event_due:
                 try:
                     with exclusive_lock(_lock_path(state_path)):
-                        result = sync_once(client, state_path)
+                        result = sync_once(
+                            client, state_path, sync_grouping=sync_grouping,
+                        )
                     if result.conflict:
                         print(
                             _CONFLICT_MESSAGE,
@@ -593,6 +602,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="maximum seconds between full checks (default: 60)",
     )
 
+    for command in (status, once, watch):
+        command.add_argument(
+            "--sync-grouping",
+            action="store_true",
+            help="include the grouping mode and per-app grouping exceptions",
+        )
+
     commands.add_parser("doctor", help="show full diagnostic information")
     commands.add_parser(
         "self-test",
@@ -616,14 +632,21 @@ def main(argv: list[str] | None = None) -> int:
 
         client = PlasmaClient(args.qdbus)
         if args.command == "status":
-            return command_status(client, args.state_file, as_json=args.json)
+            return command_status(
+                client, args.state_file, as_json=args.json,
+                sync_grouping=args.sync_grouping,
+            )
         if args.command == "once":
-            return command_once(client, args.state_file, dry_run=args.dry_run)
+            return command_once(
+                client, args.state_file, dry_run=args.dry_run,
+                sync_grouping=args.sync_grouping,
+            )
         if args.command == "watch":
             return command_watch(
                 client,
                 args.state_file,
                 args.fallback_interval,
+                sync_grouping=args.sync_grouping,
             )
         if args.command == "self-test":
             return command_self_test(client, args.state_file)

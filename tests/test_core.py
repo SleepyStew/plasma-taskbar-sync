@@ -10,8 +10,8 @@ from plasma_taskbar_sync.core import (
     effective_launchers,
     sync_once,
 )
-from plasma_taskbar_sync.model import TaskManager
-from plasma_taskbar_sync.state import empty_state, read_state
+from plasma_taskbar_sync.model import Grouping, SyncResult, TaskManager
+from plasma_taskbar_sync.state import empty_state, read_state, write_state
 
 
 def manager(widget: int, screen: int, launchers: str) -> TaskManager:
@@ -47,7 +47,7 @@ class FakeClient:
         self.managers = managers
         self.writes: list[str] = []
 
-    def task_managers(self, _state: object) -> list[TaskManager]:
+    def task_managers(self, _state: object, *, include_grouping: bool = False) -> list[TaskManager]:
         return self.managers
 
     def set_all_launchers(self, launchers: str) -> None:
@@ -183,6 +183,98 @@ class SyncOnceTests(unittest.TestCase):
 
             self.assertEqual(result.managers, 0)
             self.assertFalse(state_path.exists())
+
+
+class GroupingClient(FakeClient):
+    def __init__(self) -> None:
+        super().__init__([manager(1, 0, "a"), manager(2, 1, "a")])
+        self.grouping_writes: list[dict[int, dict[str, int | list[str]]]] = []
+        self.set_current_grouping(0, Grouping(1, frozenset(), frozenset()))
+        self.set_current_grouping(1, self.managers[0].grouping)
+
+    def set_current_grouping(self, index: int, grouping: Grouping | None) -> None:
+        self.managers[index] = replace(self.managers[index], grouping=grouping)
+
+    def set_grouping(self, changes: dict[int, dict[str, int | list[str]]]) -> None:
+        self.grouping_writes.append(changes)
+        for index, item in enumerate(self.managers):
+            if item.widget in changes:
+                assert item.grouping is not None
+                current = item.grouping.to_record()
+                current.update(changes[item.widget])
+                self.set_current_grouping(index, Grouping.from_record(current))
+
+
+class GroupingSyncTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "state.json"
+        self.client = GroupingClient()
+        self.ungrouped = Grouping(1, frozenset({"test.desktop"}), frozenset({"applications:test.desktop"}))
+
+    def sync(self, *, dry_run: bool = False) -> SyncResult:
+        return sync_once(self.client, self.path, sync_grouping=True, dry_run=dry_run)
+
+    def test_grouping_is_opt_in(self) -> None:
+        self.client.set_current_grouping(1, self.ungrouped)
+        self.assertFalse(sync_once(self.client, self.path).changed)
+        self.assertEqual(self.client.grouping_writes, [])
+        self.assertNotIn("grouping", read_state(self.path))
+
+    def test_first_grouping_sync_prefers_screen_zero_with_launcher_history(self) -> None:
+        write_state(self.path, saved_state("a", {1: "a", 2: "a"}))
+        self.client.set_current_grouping(0, self.ungrouped)
+        self.assertTrue(self.sync().changed)
+        self.assertEqual(self.client.grouping_writes, [{2: {
+            "groupingAppIdBlacklist": ["test.desktop"],
+            "groupingLauncherUrlBlacklist": ["applications:test.desktop"],
+        }}])
+        self.assertEqual(self.client.writes, [])
+        self.assertFalse(self.sync().changed)
+
+    def test_secondary_can_ungroup_then_regroup_clearing_both_lists(self) -> None:
+        self.sync()
+        original = self.client.managers[0].grouping
+        self.client.set_current_grouping(1, self.ungrouped)
+        self.assertTrue(self.sync().changed)
+        self.assertEqual(self.client.managers[0].grouping, self.ungrouped)
+        self.client.set_current_grouping(1, original)
+        self.assertTrue(self.sync().changed)
+        self.assertEqual(self.client.grouping_writes[-1], {1: {
+            "groupingAppIdBlacklist": [],
+            "groupingLauncherUrlBlacklist": [],
+        }})
+        self.assertFalse(self.sync().changed)
+
+    def test_strategy_propagates_independently_of_launchers(self) -> None:
+        self.sync()
+        self.client.set_current_grouping(1, Grouping(0, frozenset(), frozenset()))
+        self.client.managers[0] = manager(1, 0, "b")
+        self.client.set_current_grouping(0, Grouping(1, frozenset(), frozenset()))
+        self.assertTrue(self.sync().changed)
+        self.assertEqual(self.client.grouping_writes, [{1: {"groupingStrategy": 0}}])
+        self.assertEqual(self.client.writes, ["b"])
+
+    def test_conflicting_grouping_edits_use_screen_zero(self) -> None:
+        self.sync()
+        self.client.set_current_grouping(0, self.ungrouped)
+        self.client.set_current_grouping(1, Grouping(0, frozenset(), frozenset()))
+        self.assertTrue(self.sync().conflict)
+        self.assertEqual(self.client.managers[1].grouping, self.ungrouped)
+
+    def test_new_widget_adopts_previous_grouping_after_launcher_only_pass(self) -> None:
+        self.sync()
+        self.client.managers.append(replace(manager(3, 2, "a"), grouping=self.ungrouped))
+        sync_once(self.client, self.path)
+        self.assertTrue(self.sync().changed)
+        self.assertEqual(self.client.managers[2].grouping, self.client.managers[0].grouping)
+
+    def test_grouping_dry_run_changes_neither_plasma_nor_state(self) -> None:
+        self.client.set_current_grouping(1, self.ungrouped)
+        self.assertTrue(self.sync(dry_run=True).changed)
+        self.assertEqual(self.client.grouping_writes, [])
+        self.assertFalse(self.path.exists())
 
 
 if __name__ == "__main__":

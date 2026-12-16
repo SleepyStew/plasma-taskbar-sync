@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any, Iterator
 
-from plasma_taskbar_sync.model import TaskManager
+from plasma_taskbar_sync.model import Grouping, TaskManager
 
 
 STATE_VERSION = 1
@@ -56,6 +56,15 @@ def _validate_state(data: Any, path: Path) -> State:
         )
         if not valid:
             raise ValueError(f"Invalid state for widget {widget_id!r} in {path}")
+    if "grouping" in data:
+        grouping = data["grouping"]
+        if (
+            not isinstance(grouping, dict)
+            or not isinstance(grouping.get("widgets"), list)
+            or not all(type(widget) is int for widget in grouping["widgets"])
+        ):
+            raise ValueError(f"Invalid grouping state in {path}")
+        Grouping.from_record(grouping.get("selected"))
     return data
 
 

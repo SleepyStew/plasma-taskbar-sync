@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 
-from plasma_taskbar_sync.model import SyncDecision, SyncResult, TaskManager
+from plasma_taskbar_sync.model import Grouping, SyncDecision, SyncResult, TaskManager
 from plasma_taskbar_sync.state import (
     State,
     from_managers,
@@ -17,9 +17,13 @@ from plasma_taskbar_sync.state import (
 
 
 class PlasmaSyncClient(Protocol):
-    def task_managers(self, state: State) -> list[TaskManager]: ...
+    def task_managers(
+        self, state: State, *, include_grouping: bool = False,
+    ) -> list[TaskManager]: ...
 
     def set_all_launchers(self, launchers: str) -> None: ...
+
+    def set_grouping(self, changes: dict[int, dict[str, int | list[str]]]) -> None: ...
 
 
 def _primary_manager(managers: list[TaskManager]) -> TaskManager:
@@ -80,16 +84,43 @@ def choose_launchers(managers: list[TaskManager], state: State) -> SyncDecision:
     return SyncDecision(_primary_manager(managers).launchers, conflict=True)
 
 
+def _choose_grouping(
+    managers: list[TaskManager], state: State,
+) -> tuple[Grouping, bool]:
+    primary = _primary_manager(managers).grouping
+    if primary is None or any(manager.grouping is None for manager in managers):
+        raise ValueError("Plasma did not return grouping settings for all task managers")
+    if "grouping" not in state:
+        return primary, False
+
+    saved = state["grouping"]
+    previous = Grouping.from_record(saved["selected"])
+    known_widgets = set(saved["widgets"])
+    changed = {
+        manager.grouping
+        for manager in managers
+        if manager.widget in known_widgets and manager.grouping != previous
+    }
+    if not changed:
+        return previous, False
+    if len(changed) == 1:
+        chosen = next(iter(changed))
+        assert chosen is not None
+        return chosen, False
+    return primary, True
+
+
 def sync_once(
     client: PlasmaSyncClient,
     state_path: Path,
     *,
     dry_run: bool = False,
+    sync_grouping: bool = False,
 ) -> SyncResult:
     """Run one sync pass against a Plasma client."""
 
     state = read_state(state_path)
-    managers = client.task_managers(state)
+    managers = client.task_managers(state, include_grouping=sync_grouping)
     decision = choose_launchers(managers, state)
     if decision.launchers is None:
         return SyncResult(
@@ -112,14 +143,37 @@ def sync_once(
         )
         for item in managers
     ]
-    if needs_write and not dry_run:
-        client.set_all_launchers(decision.launchers)
+    new_state = from_managers(synced, decision.launchers)
+    grouping_changes: dict[int, dict[str, int | list[str]]] = {}
+    grouping_conflict = False
+    if sync_grouping:
+        grouping, grouping_conflict = _choose_grouping(managers, state)
+        target = grouping.to_record()
+        for manager in managers:
+            assert manager.grouping is not None
+            current = manager.grouping.to_record()
+            changes = {
+                key: value for key, value in target.items() if current[key] != value
+            }
+            if changes:
+                grouping_changes[manager.widget] = changes
+        new_state["grouping"] = {
+            "selected": target,
+            "widgets": [manager.widget for manager in managers],
+        }
+    elif "grouping" in state:
+        new_state["grouping"] = state["grouping"]
+
     if not dry_run:
-        write_state(state_path, from_managers(synced, decision.launchers))
+        if needs_write:
+            client.set_all_launchers(decision.launchers)
+        if grouping_changes:
+            client.set_grouping(grouping_changes)
+        write_state(state_path, new_state)
 
     return SyncResult(
         managers=len(managers),
-        changed=needs_write,
-        conflict=decision.conflict,
+        changed=needs_write or bool(grouping_changes),
+        conflict=decision.conflict or grouping_conflict,
         launchers=decision.launchers,
     )

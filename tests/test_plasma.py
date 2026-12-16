@@ -87,6 +87,56 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(client.refreshes, 1)
 
 
+class GroupingTests(unittest.TestCase):
+    def test_grouping_is_read_with_typed_defaults_and_compared_as_sets(self) -> None:
+        record = {
+            "panel": 10,
+            "screen": 0,
+            "widget": 3,
+            "plugin": "org.kde.plasma.icontasks",
+            "root": "a",
+            "general": "a",
+            "grouping": {
+                "groupingStrategy": 0,
+                "groupingAppIdBlacklist": ["b", "a", "b"],
+                "groupingLauncherUrlBlacklist": ["applications:a,b.desktop", ""],
+            },
+        }
+        client = StubClient([record])
+        self.assertIsNone(client.task_managers(empty_state())[0].grouping)
+        grouping = client.task_managers(empty_state(), include_grouping=True)[0].grouping
+        assert grouping is not None
+        self.assertEqual(grouping.to_record(), {
+            "groupingStrategy": 0,
+            "groupingAppIdBlacklist": ["a", "b"],
+            "groupingLauncherUrlBlacklist": ["", "applications:a,b.desktop"],
+        })
+        script = client.scripts[-1]
+        self.assertIn('var includeGrouping = true;', script)
+        self.assertIn('readConfig("groupingStrategy", 1)', script)
+        self.assertIn('readConfig("groupingAppIdBlacklist", [])', script)
+        self.assertIn('readConfig("groupingLauncherUrlBlacklist", [])', script)
+
+    def test_writes_use_general_reload_and_no_launcher_cache_rebuild(self) -> None:
+        client = StubClient([])
+        client.set_grouping({12: {
+            "groupingStrategy": 0,
+            "groupingAppIdBlacklist": [],
+            "groupingLauncherUrlBlacklist": ["applications:a,b.desktop"],
+        }})
+        script = client.scripts[-1]
+        self.assertIn('var targets = {"12":', script)
+        self.assertIn('"groupingStrategy": 0', script)
+        self.assertIn('"groupingAppIdBlacklist": []', script)
+        self.assertIn('["applications:a,b.desktop"]', script)
+        self.assertIn('if (!target || !supported[widget.type]) continue;', script)
+        self.assertIn('currentConfigGroup = ["General"]', script)
+        self.assertIn('widget.writeConfig(key, target[key]);', script)
+        self.assertIn('widget.reloadConfig();', script)
+        self.assertNotIn('"launchers"', script)
+        self.assertEqual(client.refreshes, 0)
+
+
 class QdbusTests(unittest.TestCase):
     def test_explicit_command_must_exist(self) -> None:
         with patch("plasma_taskbar_sync.plasma.shutil.which", return_value=None):

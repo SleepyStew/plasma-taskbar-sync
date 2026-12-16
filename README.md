@@ -51,9 +51,9 @@ These dependencies come pre-installed on most Plasma distros.
 
 ```text
 plasma-taskbar-sync doctor
-plasma-taskbar-sync status [--json]
-plasma-taskbar-sync once [--dry-run]
-plasma-taskbar-sync watch [--fallback-interval SECONDS]
+plasma-taskbar-sync status [--json] [--sync-grouping]
+plasma-taskbar-sync once [--dry-run] [--sync-grouping]
+plasma-taskbar-sync watch [--fallback-interval SECONDS] [--sync-grouping]
 plasma-taskbar-sync self-test
 ```
 
@@ -65,6 +65,36 @@ plasma-taskbar-sync self-test
 
 The self-test changes one taskbar, checks that the change reaches all taskbars,
 then restores each taskbar and the prior state file.
+
+## Optional window grouping sync
+
+By default, only pinned apps and their order are synced. Add `--sync-grouping`
+if you also want the grouping mode (**Do Not Group** or **By Program Name**) and
+per-app group/ungroup exceptions synced between standard Task Manager and
+Icons-only Task Manager widgets. Other widgets, panel layout, and settings such
+as **Only when the task manager is full** are left unchanged.
+
+Preview the first pass with `plasma-taskbar-sync once --dry-run --sync-grouping`.
+The first enabled pass uses screen 0's grouping settings (or the first task
+manager if there is none on screen 0), even if launchers are already synced.
+After that, edits on any synced task manager propagate. The grouping mode and
+its two exception lists are treated as one snapshot for conflict resolution,
+independently of launcher edits. Like pin sync, conflicting changes fall back
+to screen 0 or the first task manager.
+
+To enable grouping in the installed service, run
+`systemctl --user edit plasma-taskbar-sync.service` and add this override:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=%h/.local/bin/plasma-taskbar-sync watch --sync-grouping
+```
+
+Restart with `systemctl --user restart plasma-taskbar-sync.service`.
+Use `plasma-taskbar-sync status --sync-grouping` to check both settings.
+The self-test still tests launchers only. Removing the option stops syncing
+subsequent grouping edits; it does not undo settings already copied.
 
 ## Update
 

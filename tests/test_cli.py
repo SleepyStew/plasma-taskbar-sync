@@ -19,7 +19,7 @@ from plasma_taskbar_sync.cli import (
     main,
 )
 from plasma_taskbar_sync.events import EventSource
-from plasma_taskbar_sync.model import SyncResult, TaskManager
+from plasma_taskbar_sync.model import Grouping, SyncResult, TaskManager
 from plasma_taskbar_sync.state import State
 
 
@@ -27,12 +27,12 @@ class StatusClient:
     def __init__(self, managers: list[TaskManager]) -> None:
         self.managers = managers
 
-    def task_managers(self, _state: State) -> list[TaskManager]:
+    def task_managers(self, _state: State, *, include_grouping: bool = False) -> list[TaskManager]:
         return self.managers
 
 
 class FailingStatusClient:
-    def task_managers(self, _state: State) -> list[TaskManager]:
+    def task_managers(self, _state: State, *, include_grouping: bool = False) -> list[TaskManager]:
         raise OSError("Plasma bus unavailable")
 
 
@@ -121,6 +121,13 @@ class ParserTests(unittest.TestCase):
         args = build_parser().parse_args(["once", "--dry-run"])
         self.assertTrue(args.dry_run)
 
+    def test_grouping_is_opt_in_for_once_watch_and_status(self) -> None:
+        parser = build_parser()
+        for command in ("once", "watch", "status"):
+            with self.subTest(command=command):
+                self.assertFalse(parser.parse_args([command]).sync_grouping)
+                self.assertTrue(parser.parse_args([command, "--sync-grouping"]).sync_grouping)
+
     def test_self_test_always_changes_launcher_list(self) -> None:
         original = ",".join(
             [
@@ -153,7 +160,7 @@ class WatchTests(unittest.TestCase):
             order.append("watch")
             return source
 
-        def run_sync(_client: object, _path: Path) -> SyncResult:
+        def run_sync(_client: object, _path: Path, *, sync_grouping: bool) -> SyncResult:
             order.append("sync")
             raise KeyboardInterrupt
 
@@ -184,7 +191,8 @@ class WatchTests(unittest.TestCase):
         )
         sync_times: list[float] = []
 
-        def run_sync(_client: object, _path: Path) -> SyncResult:
+        def run_sync(_client: object, _path: Path, *, sync_grouping: bool) -> SyncResult:
+            self.assertTrue(sync_grouping)
             sync_times.append(clock.now)
             return unchanged_result()
 
@@ -198,6 +206,7 @@ class WatchTests(unittest.TestCase):
                         object(),
                         Path(directory) / "state.json",
                         60,
+                        sync_grouping=True,
                         event_source_factory=lambda _path: source,
                         monotonic=clock.monotonic,
                         sleep=clock.sleep,
@@ -211,7 +220,7 @@ class WatchTests(unittest.TestCase):
         source = TimedEventSource(clock, stop_at=60.1)
         sync_times: list[float] = []
 
-        def run_sync(_client: object, _path: Path) -> SyncResult:
+        def run_sync(_client: object, _path: Path, *, sync_grouping: bool) -> SyncResult:
             sync_times.append(clock.now)
             return unchanged_result()
 
@@ -237,7 +246,7 @@ class WatchTests(unittest.TestCase):
         source = TimedEventSource(clock, stop_at=2.1)
         sync_times: list[float] = []
 
-        def run_sync(_client: object, _path: Path) -> SyncResult:
+        def run_sync(_client: object, _path: Path, *, sync_grouping: bool) -> SyncResult:
             sync_times.append(clock.now)
             if len(sync_times) == 1:
                 raise OSError("Plasma is starting")
@@ -268,7 +277,7 @@ class WatchTests(unittest.TestCase):
         source = TimedEventSource(clock, stop_at=10.1)
         sync_times: list[float] = []
 
-        def run_sync(_client: object, _path: Path) -> SyncResult:
+        def run_sync(_client: object, _path: Path, *, sync_grouping: bool) -> SyncResult:
             sync_times.append(clock.now)
             if len(sync_times) == 1:
                 clock.now += 8.0
@@ -308,7 +317,7 @@ class WatchTests(unittest.TestCase):
                 raise OSError("inotify blocked")
             return source
 
-        def run_sync(_client: object, _path: Path) -> SyncResult:
+        def run_sync(_client: object, _path: Path, *, sync_grouping: bool) -> SyncResult:
             sync_times.append(clock.now)
             return unchanged_result()
 
@@ -411,6 +420,25 @@ class StatusTests(unittest.TestCase):
             output.getvalue(),
             "Taskbars: out of sync (1 found)\nService: running\n",
         )
+
+    def test_status_checks_grouping_only_when_requested(self) -> None:
+        managers = [
+            TaskManager(1, 0, 2, "org.kde.plasma.icontasks", "a", "a", "a",
+                        Grouping(0, frozenset(), frozenset())),
+            TaskManager(3, 1, 4, "org.kde.plasma.taskmanager", "a", "a", "a",
+                        Grouping(1, frozenset(), frozenset())),
+        ]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("plasma_taskbar_sync.cli.service_details",
+                  return_value=ServiceDetails("active", "enabled")),
+            redirect_stdout(io.StringIO()),
+        ):
+            state_path = Path(directory) / "state.json"
+            self.assertEqual(command_status(StatusClient(managers), state_path), 0)
+            self.assertEqual(
+                command_status(StatusClient(managers), state_path, sync_grouping=True), 1,
+            )
 
     def test_stopped_service_is_unhealthy(self) -> None:
         managers = [
