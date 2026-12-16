@@ -96,6 +96,31 @@ def unchanged_result() -> SyncResult:
 
 
 class ParserTests(unittest.TestCase):
+    def test_widget_sync_requires_explicit_panels_and_allowlisted_widgets(self) -> None:
+        enable = "--sync-panel-widgets"
+        panels = ["--panel", "10", "--panel", "20"]
+        widget = ["--widget", "org.kde.plasma.digitalclock"]
+        for args in (
+            [enable], [enable, *panels], [enable, *widget], [*panels, *widget],
+            [enable, *panels, "--widget", "org.kde.plasma.systemtray"],
+        ):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(["once", *args])
+
+    def test_widget_sync_forwards_a_canonical_scope(self) -> None:
+        with patch("plasma_taskbar_sync.cli.PlasmaClient"), patch(
+            "plasma_taskbar_sync.cli.command_once", return_value=0,
+        ) as once:
+            result = main([
+                "once", "--dry-run", "--sync-panel-widgets", "--panel", "20", "--panel", "10",
+                "--widget", "org.kde.plasma.showdesktop", "--widget", "org.kde.plasma.digitalclock",
+            ])
+        self.assertEqual(result, 0)
+        self.assertTrue(once.call_args.kwargs["dry_run"])
+        self.assertEqual(once.call_args.kwargs["widget_scope"].to_record(), {
+            "panels": [10, 20], "plugins": ["org.kde.plasma.digitalclock", "org.kde.plasma.showdesktop"],
+        })
+
     def test_command_is_required(self) -> None:
         with redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
@@ -151,6 +176,30 @@ class ParserTests(unittest.TestCase):
 
 
 class WatchTests(unittest.TestCase):
+    def test_widget_watch_rechecks_after_two_seconds_without_an_event(self) -> None:
+        from plasma_taskbar_sync.widgets import WidgetResult, WidgetScope
+
+        clock = FakeClock()
+        event_source = TimedEventSource(clock, stop_at=4.1)
+        scope = WidgetScope((10, 20), ("org.kde.plasma.digitalclock",))
+        calls = []
+
+        def sync_widgets(_client, _path, widget_scope):
+            self.assertEqual(widget_scope, scope)
+            calls.append(clock.now)
+            return WidgetResult("in sync")
+
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "plasma_taskbar_sync.cli.sync_once", return_value=unchanged_result(),
+        ), patch("plasma_taskbar_sync.cli.sync_panel_widgets", side_effect=sync_widgets):
+            with self.assertRaises(KeyboardInterrupt):
+                command_watch(
+                    object(), Path(temp) / "state.json", 60.0, widget_scope=scope,
+                    event_source_factory=lambda _path: event_source,
+                    monotonic=clock.monotonic, sleep=clock.sleep,
+                )
+        self.assertEqual(calls, [0.0, 2.0, 4.0])
+
     def test_watch_is_ready_before_the_initial_sync(self) -> None:
         clock = FakeClock()
         source = TimedEventSource(clock, stop_at=0)

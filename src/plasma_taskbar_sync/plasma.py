@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import json
 import os
 import shutil
@@ -9,14 +10,13 @@ import subprocess
 from typing import Any
 
 from plasma_taskbar_sync.core import effective_launchers
+from plasma_taskbar_sync.model import TASK_MANAGER_PLUGINS as SUPPORTED_PLUGINS
 from plasma_taskbar_sync.model import Grouping, TaskManager
 from plasma_taskbar_sync.state import State, previous_for_widget
+from plasma_taskbar_sync.widget_scripts import EDIT, SNAPSHOT
+from plasma_taskbar_sync.widgets import WidgetScope
 
 
-SUPPORTED_PLUGINS = (
-    "org.kde.plasma.icontasks",
-    "org.kde.plasma.taskmanager",
-)
 CACHE_REFRESH_TIMEOUT = 30
 
 QUERY_SCRIPT = """
@@ -118,6 +118,47 @@ class PlasmaClient:
             timeout=self.timeout,
         )
         return result.stdout.strip()
+
+    def panel_edit_mode(self) -> bool:
+        result = subprocess.run(
+            [self.qdbus, "org.kde.plasmashell", "/PlasmaShell",
+             "org.kde.PlasmaShell.editMode"],
+            check=True, text=True, capture_output=True, timeout=self.timeout,
+        ).stdout.strip()
+        if result not in ("true", "false"):
+            raise ValueError("could not determine whether Plasma is in Edit Mode")
+        return result == "true"
+
+    def panel_snapshot(self, panel_ids: tuple[int, ...]) -> dict[str, Any]:
+        script = f"var panelSelection = {json.dumps(panel_ids)};\n" + SNAPSHOT
+        output = json.loads(self.evaluate(script + "print(JSON.stringify(snapshot()));"))
+        if not isinstance(output, dict):
+            raise ValueError("Plasma did not return a panel layout")
+        return output
+
+    def edit_panel_widgets(
+        self, expected: dict[str, Any], operations: Mapping[int, Sequence[str | int]],
+        *, scope: WidgetScope, phase: str,
+    ) -> dict[str, list[int]]:
+        if self.panel_edit_mode():
+            raise ValueError("Plasma entered Edit Mode before the widget write")
+        script = "".join(
+            f"var {key} = {json.dumps(value)};\n" for key, value in {
+                "panelSelection": scope.panels,
+                "expected": expected,
+                "operations": dict(operations),
+                "allowed": scope.plugins,
+                "phase": phase,
+            }.items()
+        ) + SNAPSHOT + EDIT
+        output = json.loads(self.evaluate(script))
+        if isinstance(output, dict):
+            if "error" in output:
+                raise ValueError(f"Plasma widget write rejected: {output['error']}")
+            added = output.get("added")
+            if isinstance(added, dict) and all(isinstance(ids, list) for ids in added.values()):
+                return added
+        raise ValueError("Plasma did not acknowledge the widget write")
 
     def refresh_launcher_model(self) -> None:
         """Make Plasma redraw launcher changes written through its script API."""

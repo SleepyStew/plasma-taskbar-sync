@@ -57,6 +57,8 @@ plasma-taskbar-sync watch [--fallback-interval SECONDS] [--sync-grouping]
 plasma-taskbar-sync self-test
 ```
 
+`status`, `once`, and `watch` also accept the [panel widget options](#optional-panel-widget-layout-sync).
+
 - `doctor` prints full setup, service, Plasma, and taskbar details.
 - `status` reports whether the taskbars match and the service is running.
 - `once` runs one sync and exits.
@@ -95,6 +97,72 @@ Restart with `systemctl --user restart plasma-taskbar-sync.service`.
 Use `plasma-taskbar-sync status --sync-grouping` to check both settings.
 The self-test still tests launchers only. Removing the option stops syncing
 subsequent grouping edits; it does not undo settings already copied.
+
+## Optional panel widget layout sync
+
+On **Plasma 6.8 or newer**, `--sync-panel-widgets` mirrors adding, removing,
+and reordering the widget types you select. It's separate from grouping sync.
+Use `doctor` to find your panel IDs, then select at least two panels and one
+widget plugin. For example (replace `10` and `20` with your own IDs):
+
+```sh
+plasma-taskbar-sync once --dry-run --sync-panel-widgets \
+  --panel 10 --panel 20 --widget org.kde.plasma.digitalclock
+plasma-taskbar-sync once --sync-panel-widgets \
+  --panel 10 --panel 20 --widget org.kde.plasma.digitalclock
+```
+
+You can repeat `--widget`. The allowlist is `org.kde.plasma.analogclock`,
+`org.kde.plasma.digitalclock`, `org.kde.plasma.minimizeall`,
+`org.kde.plasma.pager`, and `org.kde.plasma.showdesktop`.
+
+- Panels must be standard Plasma panels, on the same screen edge on different
+  active displays, with exactly one task manager of the same type per panel.
+  Each selected widget type can appear at most once per panel. Unselected
+  widgets must have the same types in the same relative order across panels.
+- To establish the baseline, **manually match the selected panels' widget types
+  and order**. The first enabled pass saves that baseline without changing
+  the layout. After that, one edited layout (or matching edits on several
+  panels) wins. Competing layouts pause sync; manually match the panels to
+  resolve a conflict. There is no primary-screen override for widget layouts.
+- Widget sync does not create panels or sync widget settings, size, shortcuts,
+  or global preferences. New widgets are created with Plasma defaults.
+  Reordering keeps existing widgets and their settings, but removing a selected
+  widget also removes that instance's settings; adding it back does not restore
+  them. Task managers, trays, and all other unselected widgets keep their
+  instances, settings, and relative order. Their numerical positions can shift
+  as selected widgets are moved around them.
+- Widget sync pauses while a selected panel is unavailable, the order is not
+  ready, widgets are locked, or Plasma is in Edit Mode. Close Edit Mode after
+  changing a panel. The watcher checks **0.5 seconds after the last applet-file
+  event**, or at the next full check, whichever comes first. With widget sync
+  enabled, full checks are scheduled every **2 seconds** (or sooner with a
+  shorter `--fallback-interval` and working inotify). Errors retry after
+  **2 seconds**. These are check intervals, not guaranteed completion times.
+- Each write checks the live layout again and verifies the result before saving
+  a new baseline. A failed/interrupted write can leave partial changes, but
+  sync will not retry or remove more widgets based on those changes. `status`
+  with the same options reports the expected order. To resume, manually match
+  that order on every selected panel, or choose a fresh `--state-file` and
+  establish a new baseline. Use a fresh state file if changing the panel or
+  widget selection as well. A fresh state file also resets launcher/grouping
+  history, so those features initialize as on their first run.
+
+To keep widget layouts synced, use `watch` instead of `once` with the same
+options. For the installed service, use `systemctl --user edit
+plasma-taskbar-sync.service` and put those options on the `ExecStart` in the
+same override format shown for grouping. For example:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=%h/.local/bin/plasma-taskbar-sync watch --sync-panel-widgets --panel 10 --panel 20 --widget org.kde.plasma.digitalclock
+```
+
+Restart the service after editing the override. Removing the widget options
+stops layout sync without reverting anything. `--sync-grouping` can be used
+alongside widget sync. Panel selection limits widget layout sync only; existing
+launcher and grouping sync still use all discovered task managers.
 
 ## Update
 

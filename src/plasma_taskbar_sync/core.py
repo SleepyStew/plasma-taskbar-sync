@@ -163,13 +163,16 @@ def sync_once(
         }
     elif "grouping" in state:
         new_state["grouping"] = state["grouping"]
+    if "panel_widgets" in state:
+        new_state["panel_widgets"] = state["panel_widgets"]
 
     if not dry_run:
         if needs_write:
             client.set_all_launchers(decision.launchers)
         if grouping_changes:
             client.set_grouping(grouping_changes)
-        write_state(state_path, new_state)
+        if new_state != state:
+            write_state(state_path, new_state)
 
     return SyncResult(
         managers=len(managers),

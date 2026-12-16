@@ -5,6 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+TASK_MANAGER_PLUGINS = (
+    "org.kde.plasma.icontasks",
+    "org.kde.plasma.taskmanager",
+)
+
 
 @dataclass(frozen=True)
 class Grouping:
