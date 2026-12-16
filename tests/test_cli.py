@@ -19,7 +19,7 @@ from plasma_taskbar_sync.cli import (
     main,
 )
 from plasma_taskbar_sync.events import EventSource
-from plasma_taskbar_sync.model import SyncResult, TaskManager
+from plasma_taskbar_sync.model import Grouping, SyncResult, TaskManager
 from plasma_taskbar_sync.state import State
 
 
@@ -27,12 +27,12 @@ class StatusClient:
     def __init__(self, managers: list[TaskManager]) -> None:
         self.managers = managers
 
-    def task_managers(self, _state: State) -> list[TaskManager]:
+    def task_managers(self, _state: State, *, include_grouping: bool = False) -> list[TaskManager]:
         return self.managers
 
 
 class FailingStatusClient:
-    def task_managers(self, _state: State) -> list[TaskManager]:
+    def task_managers(self, _state: State, *, include_grouping: bool = False) -> list[TaskManager]:
         raise OSError("Plasma bus unavailable")
 
 
@@ -96,6 +96,31 @@ def unchanged_result() -> SyncResult:
 
 
 class ParserTests(unittest.TestCase):
+    def test_widget_sync_requires_explicit_panels_and_allowlisted_widgets(self) -> None:
+        enable = "--sync-panel-widgets"
+        panels = ["--panel", "10", "--panel", "20"]
+        widget = ["--widget", "org.kde.plasma.digitalclock"]
+        for args in (
+            [enable], [enable, *panels], [enable, *widget], [*panels, *widget],
+            [enable, *panels, "--widget", "org.kde.plasma.systemtray"],
+        ):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(["once", *args])
+
+    def test_widget_sync_forwards_a_canonical_scope(self) -> None:
+        with patch("plasma_taskbar_sync.cli.PlasmaClient"), patch(
+            "plasma_taskbar_sync.cli.command_once", return_value=0,
+        ) as once:
+            result = main([
+                "once", "--dry-run", "--sync-panel-widgets", "--panel", "20", "--panel", "10",
+                "--widget", "org.kde.plasma.showdesktop", "--widget", "org.kde.plasma.digitalclock",
+            ])
+        self.assertEqual(result, 0)
+        self.assertTrue(once.call_args.kwargs["dry_run"])
+        self.assertEqual(once.call_args.kwargs["widget_scope"].to_record(), {
+            "panels": [10, 20], "plugins": ["org.kde.plasma.digitalclock", "org.kde.plasma.showdesktop"],
+        })
+
     def test_command_is_required(self) -> None:
         with redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
@@ -121,6 +146,13 @@ class ParserTests(unittest.TestCase):
         args = build_parser().parse_args(["once", "--dry-run"])
         self.assertTrue(args.dry_run)
 
+    def test_grouping_is_opt_in_for_once_watch_and_status(self) -> None:
+        parser = build_parser()
+        for command in ("once", "watch", "status"):
+            with self.subTest(command=command):
+                self.assertFalse(parser.parse_args([command]).sync_grouping)
+                self.assertTrue(parser.parse_args([command, "--sync-grouping"]).sync_grouping)
+
     def test_self_test_always_changes_launcher_list(self) -> None:
         original = ",".join(
             [
@@ -144,6 +176,30 @@ class ParserTests(unittest.TestCase):
 
 
 class WatchTests(unittest.TestCase):
+    def test_widget_watch_rechecks_after_two_seconds_without_an_event(self) -> None:
+        from plasma_taskbar_sync.widgets import WidgetResult, WidgetScope
+
+        clock = FakeClock()
+        event_source = TimedEventSource(clock, stop_at=4.1)
+        scope = WidgetScope((10, 20), ("org.kde.plasma.digitalclock",))
+        calls = []
+
+        def sync_widgets(_client, _path, widget_scope):
+            self.assertEqual(widget_scope, scope)
+            calls.append(clock.now)
+            return WidgetResult("in sync")
+
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "plasma_taskbar_sync.cli.sync_once", return_value=unchanged_result(),
+        ), patch("plasma_taskbar_sync.cli.sync_panel_widgets", side_effect=sync_widgets):
+            with self.assertRaises(KeyboardInterrupt):
+                command_watch(
+                    object(), Path(temp) / "state.json", 60.0, widget_scope=scope,
+                    event_source_factory=lambda _path: event_source,
+                    monotonic=clock.monotonic, sleep=clock.sleep,
+                )
+        self.assertEqual(calls, [0.0, 2.0, 4.0])
+
     def test_watch_is_ready_before_the_initial_sync(self) -> None:
         clock = FakeClock()
         source = TimedEventSource(clock, stop_at=0)
@@ -153,7 +209,7 @@ class WatchTests(unittest.TestCase):
             order.append("watch")
             return source
 
-        def run_sync(_client: object, _path: Path) -> SyncResult:
+        def run_sync(_client: object, _path: Path, *, sync_grouping: bool) -> SyncResult:
             order.append("sync")
             raise KeyboardInterrupt
 
@@ -184,7 +240,8 @@ class WatchTests(unittest.TestCase):
         )
         sync_times: list[float] = []
 
-        def run_sync(_client: object, _path: Path) -> SyncResult:
+        def run_sync(_client: object, _path: Path, *, sync_grouping: bool) -> SyncResult:
+            self.assertTrue(sync_grouping)
             sync_times.append(clock.now)
             return unchanged_result()
 
@@ -198,6 +255,7 @@ class WatchTests(unittest.TestCase):
                         object(),
                         Path(directory) / "state.json",
                         60,
+                        sync_grouping=True,
                         event_source_factory=lambda _path: source,
                         monotonic=clock.monotonic,
                         sleep=clock.sleep,
@@ -211,7 +269,7 @@ class WatchTests(unittest.TestCase):
         source = TimedEventSource(clock, stop_at=60.1)
         sync_times: list[float] = []
 
-        def run_sync(_client: object, _path: Path) -> SyncResult:
+        def run_sync(_client: object, _path: Path, *, sync_grouping: bool) -> SyncResult:
             sync_times.append(clock.now)
             return unchanged_result()
 
@@ -237,7 +295,7 @@ class WatchTests(unittest.TestCase):
         source = TimedEventSource(clock, stop_at=2.1)
         sync_times: list[float] = []
 
-        def run_sync(_client: object, _path: Path) -> SyncResult:
+        def run_sync(_client: object, _path: Path, *, sync_grouping: bool) -> SyncResult:
             sync_times.append(clock.now)
             if len(sync_times) == 1:
                 raise OSError("Plasma is starting")
@@ -268,7 +326,7 @@ class WatchTests(unittest.TestCase):
         source = TimedEventSource(clock, stop_at=10.1)
         sync_times: list[float] = []
 
-        def run_sync(_client: object, _path: Path) -> SyncResult:
+        def run_sync(_client: object, _path: Path, *, sync_grouping: bool) -> SyncResult:
             sync_times.append(clock.now)
             if len(sync_times) == 1:
                 clock.now += 8.0
@@ -308,7 +366,7 @@ class WatchTests(unittest.TestCase):
                 raise OSError("inotify blocked")
             return source
 
-        def run_sync(_client: object, _path: Path) -> SyncResult:
+        def run_sync(_client: object, _path: Path, *, sync_grouping: bool) -> SyncResult:
             sync_times.append(clock.now)
             return unchanged_result()
 
@@ -411,6 +469,25 @@ class StatusTests(unittest.TestCase):
             output.getvalue(),
             "Taskbars: out of sync (1 found)\nService: running\n",
         )
+
+    def test_status_checks_grouping_only_when_requested(self) -> None:
+        managers = [
+            TaskManager(1, 0, 2, "org.kde.plasma.icontasks", "a", "a", "a",
+                        Grouping(0, frozenset(), frozenset())),
+            TaskManager(3, 1, 4, "org.kde.plasma.taskmanager", "a", "a", "a",
+                        Grouping(1, frozenset(), frozenset())),
+        ]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("plasma_taskbar_sync.cli.service_details",
+                  return_value=ServiceDetails("active", "enabled")),
+            redirect_stdout(io.StringIO()),
+        ):
+            state_path = Path(directory) / "state.json"
+            self.assertEqual(command_status(StatusClient(managers), state_path), 0)
+            self.assertEqual(
+                command_status(StatusClient(managers), state_path, sync_grouping=True), 1,
+            )
 
     def test_stopped_service_is_unhealthy(self) -> None:
         managers = [

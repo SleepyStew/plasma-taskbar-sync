@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any, Iterator
 
-from plasma_taskbar_sync.model import TaskManager
+from plasma_taskbar_sync.model import Grouping, TaskManager
 
 
 STATE_VERSION = 1
@@ -56,7 +56,38 @@ def _validate_state(data: Any, path: Path) -> State:
         )
         if not valid:
             raise ValueError(f"Invalid state for widget {widget_id!r} in {path}")
+    if "grouping" in data:
+        grouping = data["grouping"]
+        if (
+            not isinstance(grouping, dict)
+            or not isinstance(grouping.get("widgets"), list)
+            or not all(type(widget) is int for widget in grouping["widgets"])
+        ):
+            raise ValueError(f"Invalid grouping state in {path}")
+        Grouping.from_record(grouping.get("selected"))
+    if "panel_widgets" in data:
+        layout = data["panel_widgets"]
+        scope = layout.get("scope") if isinstance(layout, dict) else None
+        if (
+            not isinstance(scope, dict)
+            or not isinstance(scope.get("panels"), list)
+            or len(scope["panels"]) < 2
+            or not all(type(panel) is int and panel > 0 for panel in scope["panels"])
+            or len(set(scope["panels"])) != len(scope["panels"])
+            or not isinstance(scope.get("plugins"), list)
+            or not scope["plugins"]
+            or not all(isinstance(plugin, str) and plugin for plugin in scope["plugins"])
+            or not _is_layout(layout.get("layout"))
+            or ("pending" in layout and not _is_layout(layout["pending"]))
+        ):
+            raise ValueError(f"Invalid panel widget state in {path}")
     return data
+
+
+def _is_layout(value: Any) -> bool:
+    return isinstance(value, list) and bool(value) and all(
+        isinstance(plugin, str) and plugin for plugin in value
+    )
 
 
 def read_state(path: Path) -> State:

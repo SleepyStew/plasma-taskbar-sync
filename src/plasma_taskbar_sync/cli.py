@@ -31,6 +31,7 @@ from plasma_taskbar_sync.state import (
     read_state,
     write_state,
 )
+from plasma_taskbar_sync.widgets import WIDGET_PLUGINS, WidgetScope, sync_panel_widgets
 
 
 _CONFLICT_MESSAGE = (
@@ -116,12 +117,16 @@ def _lock_path(state_path: Path) -> Path:
     return state_path.with_name("sync.lock")
 
 
-def _managers_in_sync(managers: list[TaskManager]) -> bool:
+def _managers_in_sync(
+    managers: list[TaskManager], *, sync_grouping: bool = False,
+) -> bool:
     values = {manager.launchers for manager in managers}
+    grouping = {manager.grouping for manager in managers}
     return (
         bool(managers)
         and len(values) == 1
         and all(manager.root == manager.general for manager in managers)
+        and (not sync_grouping or (len(grouping) == 1 and None not in grouping))
     )
 
 
@@ -130,23 +135,40 @@ def command_status(
     state_path: Path,
     *,
     as_json: bool = False,
+    sync_grouping: bool = False,
+    widget_scope: WidgetScope | None = None,
 ) -> int:
     service = service_details()
     running = service.active == "active"
     taskbar_error: str | None = None
     try:
         state = read_state(state_path)
-        managers = client.task_managers(state)
-        synced: bool | None = _managers_in_sync(managers)
+        managers = client.task_managers(state, include_grouping=sync_grouping)
+        synced: bool | None = _managers_in_sync(managers, sync_grouping=sync_grouping)
     except _EXPECTED_ERRORS as error:
         managers = []
         synced = None
         taskbar_error = concise_error(error)
 
+    taskbars_synced = synced
+    widget_fields = {}
+    if widget_scope is not None:
+        try:
+            widgets = sync_panel_widgets(client, state_path, widget_scope, status_only=True)
+            widget_fields = {"panel_widgets": {"status": widgets.status, "detail": widgets.detail}}
+            if widgets.status != "in sync" and synced is True:
+                synced = False
+            widget_message = widgets.message
+        except _EXPECTED_ERRORS as error:
+            detail = concise_error(error)
+            widget_fields = {"panel_widgets": {"status": "unknown", "detail": detail}}
+            widget_message = f"Panel widgets: unknown ({detail})"
+            synced = None
     if as_json:
         print(
             json.dumps(
                 {
+                    **widget_fields,
                     "in_sync": synced,
                     "service_running": running,
                     "service_state": service.active,
@@ -164,9 +186,11 @@ def command_status(
         elif not managers:
             print("Taskbars: not found")
         else:
-            state_label = "in sync" if synced else "out of sync"
+            state_label = "in sync" if taskbars_synced else "out of sync"
             print(f"Taskbars: {state_label} ({len(managers)} found)")
 
+        if widget_scope is not None:
+            print(widget_message)
         if running:
             print("Service: running")
         elif service.active == "unavailable":
@@ -183,9 +207,17 @@ def command_once(
     state_path: Path,
     *,
     dry_run: bool = False,
+    sync_grouping: bool = False,
+    widget_scope: WidgetScope | None = None,
 ) -> int:
     with exclusive_lock(_lock_path(state_path)):
-        result = sync_once(client, state_path, dry_run=dry_run)
+        result = sync_once(client, state_path, dry_run=dry_run, sync_grouping=sync_grouping)
+        widgets = (
+            sync_panel_widgets(client, state_path, widget_scope, dry_run=dry_run)
+            if widget_scope is not None else None
+        )
+    if widgets is not None:
+        print(widgets.message)
     if result.managers == 0:
         print("No Plasma task managers found", file=sys.stderr)
         return 1
@@ -196,7 +228,7 @@ def command_once(
     else:
         action = "Synced" if result.changed else "Already in sync"
     print(f"{action}: {result.managers} task managers")
-    return 0
+    return int(widgets is not None and widgets.status == "paused")
 
 
 def command_watch(
@@ -204,16 +236,22 @@ def command_watch(
     state_path: Path,
     fallback_interval: float,
     *,
+    sync_grouping: bool = False,
+    widget_scope: WidgetScope | None = None,
     event_source_factory: Callable[[Path], EventSource] = (
         InotifyEventSource
     ),
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
+    # Leaving Edit Mode or reconnecting a monitor need not write appletsrc.
+    if widget_scope is not None:
+        fallback_interval = min(fallback_interval, _POLL_FALLBACK_SECONDS)
     last_error: str | None = None
     last_error_time = 0.0
     last_watch_error: str | None = None
     last_watch_error_time = 0.0
+    last_widget_message: str | None = None
     event_source: EventSource | None = None
     next_event_retry = monotonic()
     next_sync = next_event_retry
@@ -254,7 +292,17 @@ def command_watch(
             if now >= next_sync or event_due:
                 try:
                     with exclusive_lock(_lock_path(state_path)):
-                        result = sync_once(client, state_path)
+                        result = sync_once(
+                            client, state_path, sync_grouping=sync_grouping,
+                        )
+                        if widget_scope is not None:
+                            widgets = sync_panel_widgets(client, state_path, widget_scope)
+                            if widgets.status == "synced" or (
+                                widgets.message != last_widget_message
+                                and (widgets.status == "paused" or last_widget_message is not None)
+                            ):
+                                print(widgets.message, flush=True)
+                            last_widget_message = widgets.message if widgets.status == "paused" else None
                     if result.conflict:
                         print(
                             _CONFLICT_MESSAGE,
@@ -593,6 +641,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="maximum seconds between full checks (default: 60)",
     )
 
+    for command in (status, once, watch):
+        command.add_argument(
+            "--sync-grouping",
+            action="store_true",
+            help="include the grouping mode and per-app grouping exceptions",
+        )
+
+        command.add_argument(
+            "--sync-panel-widgets", action="store_true",
+            help="sync selected panel widget types and order (Plasma 6.8+)",
+        )
+        command.add_argument(
+            "--panel", action="append", type=int, default=[], metavar="ID",
+            help="select a panel by ID from doctor (repeat for each panel)",
+        )
+        command.add_argument(
+            "--widget", action="append", choices=WIDGET_PLUGINS, default=[], metavar="PLUGIN",
+            help="select a widget plugin (repeat for each type); choices: " + ", ".join(WIDGET_PLUGINS),
+        )
+
     commands.add_parser("doctor", help="show full diagnostic information")
     commands.add_parser(
         "self-test",
@@ -610,20 +678,38 @@ def main(argv: list[str] | None = None) -> int:
     ):
         parser.error("--fallback-interval must be at least 0.25 seconds")
 
+    widget_scope = None
+    if args.command in ("status", "once", "watch"):
+        if args.sync_panel_widgets:
+            if len(set(args.panel)) < 2 or any(panel <= 0 or panel > 2**31 - 1 for panel in args.panel):
+                parser.error("--sync-panel-widgets requires at least two distinct positive --panel IDs")
+            if not args.widget:
+                parser.error("--sync-panel-widgets requires at least one --widget plugin")
+            widget_scope = WidgetScope(tuple(sorted(set(args.panel))), tuple(sorted(set(args.widget))))
+        elif args.panel or args.widget:
+            parser.error("--panel and --widget require --sync-panel-widgets")
+
     try:
         if args.command == "doctor":
             return command_doctor(args.state_file, args.qdbus)
 
         client = PlasmaClient(args.qdbus)
         if args.command == "status":
-            return command_status(client, args.state_file, as_json=args.json)
+            return command_status(
+                client, args.state_file, as_json=args.json,
+                sync_grouping=args.sync_grouping, widget_scope=widget_scope,
+            )
         if args.command == "once":
-            return command_once(client, args.state_file, dry_run=args.dry_run)
+            return command_once(
+                client, args.state_file, dry_run=args.dry_run,
+                sync_grouping=args.sync_grouping, widget_scope=widget_scope,
+            )
         if args.command == "watch":
             return command_watch(
                 client,
                 args.state_file,
                 args.fallback_interval,
+                sync_grouping=args.sync_grouping, widget_scope=widget_scope,
             )
         if args.command == "self-test":
             return command_self_test(client, args.state_file)

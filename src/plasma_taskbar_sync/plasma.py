@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import json
 import os
 import shutil
@@ -9,17 +10,16 @@ import subprocess
 from typing import Any
 
 from plasma_taskbar_sync.core import effective_launchers
-from plasma_taskbar_sync.model import TaskManager
+from plasma_taskbar_sync.model import TASK_MANAGER_PLUGINS as SUPPORTED_PLUGINS
+from plasma_taskbar_sync.model import Grouping, TaskManager
 from plasma_taskbar_sync.state import State, previous_for_widget
+from plasma_taskbar_sync.widget_scripts import EDIT, SNAPSHOT
+from plasma_taskbar_sync.widgets import WidgetScope
 
 
-SUPPORTED_PLUGINS = (
-    "org.kde.plasma.icontasks",
-    "org.kde.plasma.taskmanager",
-)
 CACHE_REFRESH_TIMEOUT = 30
 
-QUERY_SCRIPT = r"""
+QUERY_SCRIPT = """
 var supported = {
     "org.kde.plasma.icontasks": true,
     "org.kde.plasma.taskmanager": true
@@ -36,14 +36,22 @@ for (var panelIndex = 0; panelIndex < panelIds.length; ++panelIndex) {
         var root = widget.readConfig("launchers", "");
         widget.currentConfigGroup = ["General"];
         var general = widget.readConfig("launchers", "");
-        result.push({
+        var record = {
             panel: panel.id,
             screen: panel.screen,
             widget: widget.id,
             plugin: widget.type,
             root: String(root || ""),
             general: String(general || "")
-        });
+        };
+        if (includeGrouping) {
+            record.grouping = {
+                groupingStrategy: widget.readConfig("groupingStrategy", 1),
+                groupingAppIdBlacklist: widget.readConfig("groupingAppIdBlacklist", []),
+                groupingLauncherUrlBlacklist: widget.readConfig("groupingLauncherUrlBlacklist", [])
+            };
+        }
+        result.push(record);
     }
 }
 print(JSON.stringify(result));
@@ -111,6 +119,47 @@ class PlasmaClient:
         )
         return result.stdout.strip()
 
+    def panel_edit_mode(self) -> bool:
+        result = subprocess.run(
+            [self.qdbus, "org.kde.plasmashell", "/PlasmaShell",
+             "org.kde.PlasmaShell.editMode"],
+            check=True, text=True, capture_output=True, timeout=self.timeout,
+        ).stdout.strip()
+        if result not in ("true", "false"):
+            raise ValueError("could not determine whether Plasma is in Edit Mode")
+        return result == "true"
+
+    def panel_snapshot(self, panel_ids: tuple[int, ...]) -> dict[str, Any]:
+        script = f"var panelSelection = {json.dumps(panel_ids)};\n" + SNAPSHOT
+        output = json.loads(self.evaluate(script + "print(JSON.stringify(snapshot()));"))
+        if not isinstance(output, dict):
+            raise ValueError("Plasma did not return a panel layout")
+        return output
+
+    def edit_panel_widgets(
+        self, expected: dict[str, Any], operations: Mapping[int, Sequence[str | int]],
+        *, scope: WidgetScope, phase: str,
+    ) -> dict[str, list[int]]:
+        if self.panel_edit_mode():
+            raise ValueError("Plasma entered Edit Mode before the widget write")
+        script = "".join(
+            f"var {key} = {json.dumps(value)};\n" for key, value in {
+                "panelSelection": scope.panels,
+                "expected": expected,
+                "operations": dict(operations),
+                "allowed": scope.plugins,
+                "phase": phase,
+            }.items()
+        ) + SNAPSHOT + EDIT
+        output = json.loads(self.evaluate(script))
+        if isinstance(output, dict):
+            if "error" in output:
+                raise ValueError(f"Plasma widget write rejected: {output['error']}")
+            added = output.get("added")
+            if isinstance(added, dict) and all(isinstance(ids, list) for ids in added.values()):
+                return added
+        raise ValueError("Plasma did not acknowledge the widget write")
+
     def refresh_launcher_model(self) -> None:
         """Make Plasma redraw launcher changes written through its script API."""
 
@@ -123,20 +172,30 @@ class PlasmaClient:
             timeout=CACHE_REFRESH_TIMEOUT,
         )
 
-    def task_managers(self, state: State) -> list[TaskManager]:
-        output = self.evaluate(QUERY_SCRIPT)
+    def task_managers(
+        self, state: State, *, include_grouping: bool = False,
+    ) -> list[TaskManager]:
+        script = (
+            f"var includeGrouping = {json.dumps(include_grouping)};\n" + QUERY_SCRIPT
+        )
+        output = self.evaluate(script)
         records = json.loads(output or "[]")
         if not isinstance(records, list):
             raise ValueError("Plasma returned invalid task manager data")
 
-        managers = [self._parse_manager(record, state) for record in records]
+        managers = [
+            self._parse_manager(record, state, include_grouping=include_grouping)
+            for record in records
+        ]
         return sorted(
             managers,
             key=lambda item: (item.screen, item.panel, item.widget),
         )
 
     @staticmethod
-    def _parse_manager(record: Any, state: State) -> TaskManager:
+    def _parse_manager(
+        record: Any, state: State, *, include_grouping: bool,
+    ) -> TaskManager:
         if not isinstance(record, dict):
             raise ValueError("Plasma returned an invalid task manager record")
         try:
@@ -154,6 +213,9 @@ class PlasmaClient:
             raise ValueError(f"Plasma returned an unsupported task manager: {plugin}")
         previous = previous_for_widget(state, widget)
         launchers = effective_launchers(root, general, previous)
+        grouping = (
+            Grouping.from_record(record.get("grouping")) if include_grouping else None
+        )
         return TaskManager(
             panel=panel,
             screen=screen,
@@ -162,7 +224,36 @@ class PlasmaClient:
             root=root,
             general=general,
             launchers=launchers,
+            grouping=grouping,
         )
+
+    def set_grouping(self, changes: dict[int, dict[str, int | list[str]]]) -> None:
+        """Apply grouping changes via the applets' live config notifications."""
+
+        targets = json.dumps(changes)
+        plugins = json.dumps({plugin: True for plugin in SUPPORTED_PLUGINS})
+        script = f"""
+var targets = {targets};
+var supported = {plugins};
+var keys = ["groupingStrategy", "groupingAppIdBlacklist", "groupingLauncherUrlBlacklist"];
+for (var panelIndex = 0; panelIndex < panelIds.length; ++panelIndex) {{
+    var panel = panelById(panelIds[panelIndex]);
+    if (!panel) continue;
+    var widgets = panel.widgets();
+    for (var widgetIndex = 0; widgetIndex < widgets.length; ++widgetIndex) {{
+        var widget = widgets[widgetIndex];
+        var target = targets[widget.id];
+        if (!target || !supported[widget.type]) continue;
+        widget.currentConfigGroup = ["General"];
+        for (var i = 0; i < keys.length; ++i) {{
+            var key = keys[i];
+            if (key in target) widget.writeConfig(key, target[key]);
+        }}
+        widget.reloadConfig();
+    }}
+}}
+"""
+        self.evaluate(script)
 
     def set_all_launchers(self, launchers: str) -> None:
         target = _launcher_array(launchers)

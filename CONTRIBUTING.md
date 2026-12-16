@@ -4,8 +4,9 @@ Thanks for helping with Plasma Taskbar Sync.
 
 ## Scope
 
-Keep the project focused on pinned apps and their order across standard Plasma
-task managers. Panel layouts, themes, and other widgets are outside its scope.
+Keep the project focused on pinned apps, their order, and optional window
+grouping across standard Plasma task managers. Panel layouts, themes, and other
+widgets are outside its scope.
 
 The project has one install path: clone the repository and run `./install.sh`.
 Do not add Python package metadata, release archives, downloaded dependencies,
